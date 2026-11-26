@@ -217,8 +217,9 @@ def main(daily=False):
         ok = "all good" if not problems else f"{len(problems)} issue(s) above"
         send(f"🍓 <b>Pi status, {now:%a %d %b}</b>\n"
              f"Up {up} · {t:.0f}°C · {avail} MB memory free · {disk_free:.0f}% storage free\n"
-             f"Power {'OK' if not words else 'see warning'} · {ok}.\n"
-             f"Market-hours scanner starts at 8:25 am{' (weekend: not today)' if now.weekday() >= 5 else ''}.")
+             f"Power {'OK' if not words else 'see warning'} · {ok}."
+             + (f"\n{os.environ.get('RS_NAME', 'Website')}: {'down' if st.get('rs_down', 0) >= 2 else 'up'}"
+                if os.environ.get("RS_OPS_DB") else ""))
     json.dump(st, open(STATE, "w"))
     print(f"{now:%H:%M} temp={t} throttled={hex(flags) if flags is not None else None} free_mem={avail} disk_free={disk_free:.0f}% day={day_active}")
 

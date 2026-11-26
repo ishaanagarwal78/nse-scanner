@@ -30,7 +30,7 @@ HEALTH = os.environ.get("RS_HEALTH", "http://127.0.0.1:8000/health")
 NAME = os.environ.get("RS_NAME", "Website")
 ENABLED = bool(DB)
 
-# must match the app's DEFAULT_SETTINGS names; descriptions shown in /rs_settings
+# must match the app's DEFAULT_SETTINGS names; descriptions shown in /limits
 SETTINGS = {
     "public_enabled": "public search page on (1) / off (0)",
     "api_enabled": "API on (1) / off (0)",
@@ -120,10 +120,55 @@ def status_line():
             + ("" if h.get("public_search") else " · public search OFF"))
 
 
+def usage_line():
+    """Website numbers for the Usage screen."""
+    try:
+        t0 = midnight()
+        r = q("SELECT SUM(kind = 'search_public') s, COUNT(DISTINCT CASE WHEN kind = 'search_public' THEN ip END) v, "
+              "SUM(kind IN ('search_api', 'api_record', 'api_stats')) a, "
+              "SUM(kind IN ('block_ua', 'block_signal', 'captcha_fail', 'rate_limited', 'auth_fail', 'blocked_banned')) b "
+              "FROM events WHERE ts >= ?", (t0,))[0]
+        return (f"🔎 {e(NAME)} today: {r['s'] or 0:,} searches by {r['v'] or 0:,} visitors · "
+                f"{r['a'] or 0:,} API calls · {r['b'] or 0:,} blocked")
+    except Exception as ex:
+        return f"🔎 {e(NAME)}: no data ({e(type(ex).__name__)})"
+
+
+KIND_WORDS = {
+    "search_public": "🔍 search", "search_api": "🔑 API search", "api_record": "🔑 API record", "api_stats": "🔑 API stats",
+    "block_ua": "🚫 bot blocked", "block_signal": "🚫 non-browser blocked", "captcha_fail": "🚫 captcha failed",
+    "rate_limited": "⏳ rate limited", "auth_fail": "🔒 bad key", "blocked_banned": "⛔ banned visitor",
+    "ban": "⛔ BANNED", "error": "💥 error", "search_timeout": "🐢 slow search", "block_direct": "🚫 direct access",
+}
+
+
+def activity_view(n=30):
+    """Everything that happened on the website, newest first: searches, API calls, blocks, bans, errors."""
+    rows = q("SELECT ts, kind, ip, key_id, query, state, results, ms, detail FROM events ORDER BY id DESC LIMIT ?", (n,))
+    lines = [f"📜 <b>{e(NAME)} activity</b> (latest {len(rows)})", usage_line(), ""]
+    for r in rows:
+        who = f"key #{r['key_id']}" if r["key_id"] else (r["ip"] or "?")
+        what = KIND_WORDS.get(r["kind"], r["kind"])
+        extra = ""
+        if r["query"]:
+            extra += f" <code>{e(r['query'])}</code>"
+        if r["state"]:
+            extra += f" {e(r['state'].title())}"
+        if r["results"] is not None:
+            extra += f" → {r['results']}"
+        if r["kind"] not in ("search_public", "search_api") and r["detail"]:
+            extra += f" · {e(r['detail'][:40])}"
+        lines.append(f"{datetime.fromtimestamp(r['ts'], IST):%H:%M} {what}{extra} · {e(str(who))}")
+    if not rows:
+        lines.append("Nothing yet.")
+    return "\n".join(lines)[:4000], [[B("🔄 Refresh", "logs"), B("🔍 Searches", "rs:searches"), B("🛡 Abuse", "rs:abuse")],
+                                     [B("🖥 App log", "rs:logs"), B("⬅️ Menu", "menu")]]
+
+
 # ---------- views: each returns (html, keyboard) ----------
 def menu_view():
     pub = setting("public_enabled") == "1"
-    text = f"🔎 <b>{e(NAME)}</b>\n{status_line()}\n\nType /rs_help for every command."
+    text = f"🔎 <b>{e(NAME)}</b>\n{status_line()}\n\nType /help for every command."
     kb = [[B("📊 Status", "rs:status"), B("🔍 Searches", "rs:searches")],
           [B("🛡 Abuse", "rs:abuse"), B("🔑 API keys", "rs:keys")],
           [B("📜 Logs", "rs:logs"), B("⚙️ Limits", "rs:settings")],
@@ -197,7 +242,7 @@ def abuse_view():
     lines.append(f"\n<b>Active bans ({len(bans)})</b>")
     lines += [f"<code>{e(b['ip'])}</code> {(b['until'] - time.time()) / 3600:.0f} h left · {e(b['reason'][:60])}"
               + (" · manual" if b["manual"] else "") for b in bans] or ["none"]
-    lines.append("\n/rs_ip IP for one address · /rs_ban IP [hours] · /rs_unban IP")
+    lines.append("\nOne address: /ip IP\nBlock: /ban IP [hours]   Unblock: /unban IP")
     return "\n".join(lines)[:4000], [[B("🔄 Refresh", "rs:abuse")], BACK]
 
 
@@ -230,8 +275,8 @@ def keys_view():
                    B(f"🗑 Delete #{k['id']}", f"rs:key:askdel:{k['id']}")])
     if not rows:
         lines.append("No keys yet.")
-    lines.append("\nNew key: /rs_newkey Label [per_min] [per_day] [days valid]\n"
-                 "Limits: /rs_limit ID per_min per_day")
+    lines.append("\nNew key: /newkey Name [per_min] [per_day] [days valid]\n"
+                 "Change limits: /keylimit ID per_min per_day")
     return "\n".join(lines)[:4000], kb + [[B("🔄 Refresh", "rs:keys")], BACK]
 
 
@@ -239,7 +284,7 @@ def settings_view():
     vals = {r["key"]: r["value"] for r in q("SELECT key, value FROM settings")}
     lines = ["⚙️ <b>Live limits</b> (apply within 5 seconds)"]
     lines += [f"<code>{k}</code> = <b>{e(vals.get(k, '?'))}</b> · {e(d)}" for k, d in SETTINGS.items()]
-    lines.append("\nChange: /rs_set name value")
+    lines.append("\nChange one: /setlimit name value\nExample: /setlimit pub_per_day 100")
     return "\n".join(lines), [BACK]
 
 
@@ -248,20 +293,53 @@ def logs_view():
     return f"📜 <b>{e(NAME)} log</b>\n<pre>{e(out[-3500:] or 'No log lines yet.')}</pre>", [[B("🔄 Refresh", "rs:logs")], BACK]
 
 
-HELP = f"""🔎 <b>{e(NAME)} commands</b>
-/rs · menu
-/rs_status · service, health, today's numbers
-/rs_searches [n] · latest search queries
-/rs_abuse · blocks, heavy users, bans
-/rs_ip IP · everything one address did
-/rs_ban IP [hours] · /rs_unban IP
-/rs_keys · API keys
-/rs_newkey Label [per_min] [per_day] [days]
-/rs_limit ID per_min per_day
-/rs_keyoff ID · /rs_keyon ID · /rs_keydel ID
-/rs_settings · /rs_set name value
-/rs_public on|off · /rs_api on|off
-/rs_logs · /rs_restart · /rs_stop · /rs_start"""
+HELP = f"""📖 <b>Commands</b>
+
+<b>Website</b>
+/site · website menu
+/sitestatus · health and today's numbers
+/logs · everything happening on the site
+/searches · latest searches (/searches 50 for more)
+
+<b>Blocking</b>
+/blocked · blocked visitors and bans
+/ip 1.2.3.4 · what one address did
+/ban 1.2.3.4 · block an address (add hours: /ban 1.2.3.4 24)
+/unban 1.2.3.4 · remove a block
+
+<b>API keys</b>
+/keys · list keys and today's use
+/newkey Name · make a key (optional: per minute, per day, days valid)
+   e.g. /newkey Partner 30 2000 90
+/keylimit 2 60 5000 · key #2 gets 60/min, 5000/day
+/keyoff 2 · /keyon 2 · /keydel 2
+
+<b>Limits and switches</b>
+/limits · all live limits
+/setlimit pub_per_day 100 · change one
+/public off · /public on · public search page
+/api off · /api on · the API
+
+<b>Server</b>
+/status · Pi and website status
+/usage · CPU, memory, traffic
+/fan · /power · /updates
+/restartsite · /stopsite · /startsite
+/menu · buttons"""
+
+# plain command names -> internal names (the old /rs_... forms keep working)
+ALIASES = {
+    "site": "rs", "sitestatus": "rs_status", "searches": "rs_searches", "blocked": "rs_abuse", "abuse": "rs_abuse",
+    "ip": "rs_ip", "ban": "rs_ban", "unban": "rs_unban", "keys": "rs_keys", "newkey": "rs_newkey",
+    "keylimit": "rs_limit", "keyoff": "rs_keyoff", "keyon": "rs_keyon", "keydel": "rs_keydel",
+    "limits": "rs_settings", "setlimit": "rs_set", "public": "rs_public", "api": "rs_api", "applog": "rs_logs",
+    "restartsite": "rs_restart", "stopsite": "rs_stop", "startsite": "rs_start", "help": "rs_help",
+}
+
+
+def handles(word):
+    """True when a typed command (without the slash) belongs to this module."""
+    return word in ALIASES or word == "rs" or word.startswith("rs_")
 
 
 # ---------- actions ----------
@@ -364,6 +442,7 @@ def command(text, send, delete_later):
         return
     parts = text.split()
     cmd = parts[0].lstrip("/").split("@")[0].lower()
+    cmd = ALIASES.get(cmd, cmd)
     a = parts[1:]
     try:
         if cmd == "rs":
@@ -411,7 +490,8 @@ def command(text, send, delete_later):
         if cmd == "rs_keydel" and a and a[0].isdigit():
             n = run("DELETE FROM api_keys WHERE id = ?", (int(a[0]),))
             return send(f"🗑 Key #{a[0]} deleted." if n else "No such key.")
-        if cmd == "rs_set" and len(a) == 2 and a[0] in SETTINGS and a[1].isdigit():
+        if cmd == "rs_set" and len(a) == 2 and a[0].lower() in SETTINGS and a[1].isdigit():
+            a[0] = a[0].lower()
             set_setting(a[0], a[1])
             return send(f"✅ <code>{a[0]}</code> = {a[1]} (applies within 5 seconds).")
         if cmd in ("rs_public", "rs_api") and a and a[0].lower() in ("on", "off"):

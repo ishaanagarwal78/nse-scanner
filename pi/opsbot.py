@@ -1,4 +1,4 @@
-"""Ops bot for the Raspberry Pi (@nseserverbot): status, fans, scanner control, logs, updates, reboot, stress test.
+"""Ops bot for the Raspberry Pi (@nseserverbot): website controls, status, fans, logs, updates, reboot, stress test.
 
 Runs as nse-opsbot.service. Uses long polling (the Pi needs no public address for this). Only OWNER_CHAT may use it.
 
@@ -83,11 +83,11 @@ def B(text, data):
     return {"text": text, "callback_data": data}
 
 
-MENU = [[B("📊 Status", "status"), B("📈 Usage", "usage")],
+MENU = ([[B("🔎 " + rsops.NAME, "rs")]] if rsops.ENABLED else []) + [
+        [B("📊 Status", "status"), B("📈 Usage", "usage")],
         [B("⚡ Power", "power"), B("🌀 Fans", "fan")],
-        [B("🟢 Scanner", "scanner"), B("📜 Logs", "logs")],
+        [B("📜 Logs", "logs"), B("🧪 Stress test", "stress")],
         [B("🛡 Updates", "updates"), B("⬆️ Update now", "update")],
-        [B("🧪 Stress test", "stress")] + ([B("🔎 " + rsops.NAME, "rs")] if rsops.ENABLED else []),
         [B("🔁 Reboot Pi", "reboot"), B("⏻ Power off", "poweroff")]]
 POWER = None   # power.Monitor, started in main()
 
@@ -172,27 +172,15 @@ def status_view():
     mem = sh("free", "-m").splitlines()
     avail = mem[1].split()[-1] if len(mem) > 1 else "?"
     disk = sh("df", "-h", "/").splitlines()[-1].split()
-    act = {k: sh("systemctl", "is-active", u) for k, u in UNITS.items()}
-    nxt = sh("systemctl", "list-timers", "nse-day.timer", "--no-pager", "--no-legend").split("  ")[0].strip()
-    live = "–"
-    try:
-        live = "up" if requests.get("http://127.0.0.1:8765/health", timeout=3).ok else "down"
-    except Exception:
-        live = "off (runs in market hours)"
     now = datetime.now(IST)
-    scanner_on = sh("systemctl", "is-enabled", "nse-day.timer") == "enabled"
+    tunnel = sh("systemctl", "is-active", "cloudflared")
     text = "\n".join([
         f"📊 <b>Pi status</b> · {now:%a %d %b, %I:%M %p}",
         f"🌡 {t:.1f}°C · ⚡ power {throttle_words()}" + (f" · ≈{POWER.now_w:.1f} W" if POWER and POWER.now_w else ""),
         f"🧠 {avail} MB memory free · 💾 {disk[3]} free of {disk[1]}",
         f"⏱ up {sh('uptime', '-p').replace('up ', '')}",
         "",
-    ] + ([rsops.status_line()] if rsops.ENABLED else []) + ([
-        f"🟢 Market-hours scanner: <b>{act['day']}</b>" + (f" · next start {html.escape(nxt)}" if act['day'] != 'active' and nxt else ""),
-        f"📡 Live stream server: {live}",
-        f"🌙 Evening reports: {act['evening']}",
-        f"🗓 Lock-in refresh (7:30 pm): {act['tracker']}",
-    ] if scanner_on else ["🟢 Market scanner: retired (timers off)"]))
+    ] + ([rsops.status_line()] if rsops.ENABLED else []) + [f"🌐 Cloudflare tunnel: {tunnel}"])
     return text, [[B("🔄 Refresh", "status"), B("⬅️ Menu", "menu")]]
 
 
@@ -223,29 +211,20 @@ def usage_view():
     rx, tx = _net_bytes()
     load = open("/proc/loadavg").read().split()[:3]
     mem = sh("free", "-m").splitlines()[1].split()
-    scan_mem = sh("systemctl", "show", UNITS["day"], "-p", "MemoryCurrent", "--value")
+    app_mem = sh("systemctl", "show", rsops.UNIT, "-p", "MemoryCurrent", "--value") if rsops.UNIT else ""
     try:
-        scan_mem = f"{int(scan_mem) / 1e6:.0f} MB"
-    except Exception:
-        scan_mem = "not running"
-    live = {}
-    try:
-        live = requests.get("http://127.0.0.1:8765/health", timeout=3).json()
-    except Exception:
-        pass
-    data_dir = os.path.expanduser("~/nse-data")
-    files = sh("du", "-sh", data_dir).split()[0] if os.path.isdir(data_dir) else "0"
-    text = "\n".join([
+        app_mem = f"{int(app_mem) / 1e6:.0f} MB"
+    except ValueError:
+        app_mem = "not running"
+    lines = [
         "📈 <b>Usage</b>",
         f"⚙️ CPU {_cpu_pct():.0f}% · load {' / '.join(load)} (1, 5, 15 min; 4 cores)",
-        f"🧠 Memory {mem[2]} MB used of {mem[1]} MB · scanner {scan_mem}",
-        f"💾 Recorded market data: {files}",
+        f"🧠 Memory {mem[2]} MB used of {mem[1]} MB" + (f" · {html.escape(rsops.NAME)} {app_mem}" if rsops.ENABLED else ""),
         f"🌐 Data since boot: {gb(rx)} down, {gb(tx)} up",
-        f"📡 NSE live connections: {live.get('nse_connected', '–')} of {live.get('followed', '–')} · "
-        f"{live.get('nse_messages', 0):,} updates today · {live.get('nse_drops', 0)} drops" if live else "📡 Live stream: off (runs in market hours)",
-        f"👀 Website viewers on the live stream now: {live.get('viewers', 0)}" if live else "",
-    ])
-    return text, [[B("🔄 Refresh", "usage"), B("⬅️ Menu", "menu")]]
+    ]
+    if rsops.ENABLED:
+        lines.append(rsops.usage_line())
+    return "\n".join(lines), [[B("🔄 Refresh", "usage"), B("⬅️ Menu", "menu")]]
 
 
 UPD = {"pending": "?", "sec": "?", "behind": "?", "at": 0}
@@ -278,28 +257,20 @@ def updates_view():
     last = sh("bash", "-c", "grep -h 'Packages that will be upgraded' /var/log/unattended-upgrades/unattended-upgrades.log 2>/dev/null | tail -1")
     text = "\n".join([
         "🛡 <b>Updates</b>",
-        f"Scanner code: <code>{html.escape(here)}</code>",
+        f"Bot code: <code>{html.escape(here)}</code>",
         f"{'✅ Up to date' if behind in ('0', '') else f'⬆️ {behind} new change(s) on GitHub'} · checks itself nightly at 3 am",
         f"System packages waiting: {pending} ({sec} security) · security updates install themselves daily",
         f"<i>Checked {int((time.time() - UPD['at']) // 60)} min ago</i>" if UPD["at"] else "<i>First check running…</i>",
         f"<i>{html.escape(last[-200:])}</i>" if last else "",
     ])
-    return text, [[B("⬆️ Update scanner now", "update"), B("🔄 Check again", "updates:check")], [B("⬅️ Menu", "menu")]]
-
-
-def scanner_view():
-    a = sh("systemctl", "is-active", UNITS["day"])
-    text = (f"🟢 <b>Market-hours scanner</b>: {a}\n\nIt starts by itself on weekdays at 8:15 am and stops at 6:50 pm. "
-            "Use these only if something looks stuck.")
-    return text, [[B("🔄 Restart", "svc:restart"), B("▶️ Start", "svc:start"), B("⏹ Stop", "svc:stop")],
-                  [B("🌙 Run evening reports now", "svc:evening")], [B("🗓 Run lock-in refresh now", "svc:tracker")],
-                  [B("⬅️ Menu", "menu")]]
+    return text, [[B("⬆️ Update bot now", "update"), B("🔄 Check again", "updates:check")], [B("⬅️ Menu", "menu")]]
 
 
 def logs_view():
-    out = sh("journalctl", "-u", UNITS["day"], "-u", UNITS["evening"], "-u", UNITS["tracker"], "-n", "25", "--no-pager", "-o", "cat")
-    out = out[-3300:] or "No log lines yet."
-    return f"📜 <b>Last log lines</b>\n<pre>{html.escape(out)}</pre>", [[B("🔄 Refresh", "logs"), B("⬅️ Menu", "menu")]]
+    if rsops.ENABLED:
+        return rsops.activity_view()
+    out = sh("journalctl", "-u", "nse-opsbot", "-n", "25", "--no-pager", "-o", "cat")
+    return f"📜 <b>Last log lines</b>\n<pre>{html.escape(out[-3300:] or 'No log lines yet.')}</pre>", [[B("🔄 Refresh", "logs"), B("⬅️ Menu", "menu")]]
 
 
 def stress(chat, msg_id, minutes=10):
@@ -324,7 +295,7 @@ def stress(chat, msg_id, minutes=10):
     tg("sendMessage", chat_id=chat, parse_mode="HTML",
        text=(f"🧪 <b>Stress test {'passed' if ok else 'needs attention'}</b>\n"
              f"Peak {peak:.1f}°C over {len(samples) * 10 // 60} min at full load · power {flags}\n"
-             + ("The Pi handles full load comfortably; the scanner uses a small fraction of that." if ok else
+             + ("The Pi handles full load comfortably; the website uses a small fraction of that." if ok else
                 "Check the power supply and fans before relying on it 24/7.")))
 
 
@@ -341,7 +312,7 @@ def show(chat, view, msg_id=None):
 def handle(chat, data, msg_id=None):
     st = load()
     if data in ("menu", "start", "help"):
-        return show(chat, ("🍓 <b>NSE server</b>\nRaspberry Pi controls and technical alerts. Market alerts stay in the main bot.", MENU), msg_id)
+        return show(chat, ("🍓 <b>Pi server</b>\nWebsite, Raspberry Pi controls and alerts.", MENU), msg_id)
     if data == "status":
         return show(chat, status_view(), msg_id)
     if data == "rs" or data.startswith("rs:"):
@@ -355,16 +326,6 @@ def handle(chat, data, msg_id=None):
         if mode in ("on", "off"):
             fan_set(mode == "on")
         return show(chat, fan_view(), msg_id)
-    if data == "scanner":
-        return show(chat, scanner_view(), msg_id)
-    if data.startswith("svc:"):
-        act = data.split(":")[1]
-        if act in ("evening", "tracker"):
-            sh("sudo", "systemctl", "start", "--no-block", UNITS[act])
-        else:
-            sh("sudo", "systemctl", act, UNITS["day"])
-        time.sleep(2)
-        return show(chat, scanner_view(), msg_id)
     if data == "power":
         text = POWER.view() if POWER else "⚡ The power monitor is starting; try again in a few seconds."
         return show(chat, (text, [[B("🔄 Refresh", "power"), B("⬅️ Menu", "menu")]]), msg_id)
@@ -386,8 +347,7 @@ def handle(chat, data, msg_id=None):
         rev = sh("git", "-C", repo, "log", "-1", "--format=%h %s")
         bot_changed = before != sh("git", "-C", repo, "rev-parse", "HEAD") and \
             sh("git", "-C", repo, "diff", "--name-only", before, "HEAD", "--", "pi/", "scanner/ipv4.py") != ""
-        show(chat, (f"⬆️ Updated to <code>{html.escape(rev)}</code>.\nThe scanner picks it up on its next start "
-                    "(or tap Restart under Scanner)."
+        show(chat, (f"⬆️ Updated to <code>{html.escape(rev)}</code>."
                     + ("\n🔄 This update changes the ops bot itself, so it restarts now; back in about 15 seconds." if bot_changed else ""),
                     [[B("⬅️ Menu", "menu")]]), msg_id)
         if bot_changed:
@@ -396,12 +356,12 @@ def handle(chat, data, msg_id=None):
         return
     if data == "stress":
         return show(chat, ("🧪 Run all 4 cores at full power for 10 minutes and record the peak temperature? "
-                           "Best done outside market hours.", [[B("✅ Run it", "stress:go"), B("⬅️ Menu", "menu")]]), msg_id)
+                           "The website stays up but may be slower meanwhile.", [[B("✅ Run it", "stress:go"), B("⬅️ Menu", "menu")]]), msg_id)
     if data == "stress:go":
         threading.Thread(target=stress, args=(chat, msg_id), daemon=True).start()
         return
     if data == "reboot":
-        return show(chat, ("🔁 Reboot the Pi now? It's back in about 2 minutes; the scanner restarts by itself.",
+        return show(chat, ("🔁 Reboot the Pi now? It's back in about 2 minutes; the website restarts by itself.",
                            [[B("✅ Yes, reboot", "reboot:go"), B("⬅️ No", "menu")]]), msg_id)
     if data == "reboot:go":
         show(chat, ("🔁 Rebooting… services stop first, then the Pi restarts. I'll message you when I'm back.", []), msg_id)
@@ -413,8 +373,7 @@ def handle(chat, data, msg_id=None):
     if data == "poweroff":
         return show(chat, ("⏻ <b>Power off the Pi?</b>\n\nIt stops every service, saves everything to the card and shuts down. "
                            "<b>It will not come back by itself</b>: a Pi 3B has no power button, so to start it again "
-                           "unplug the power and plug it back in.\n\nWhile it's off, the scanner, live prices and evening "
-                           "reports stop. The website and the main bot keep working.",
+                           "unplug the power and plug it back in.\n\nWhile it's off, the website is offline.",
                            [[B("✅ Yes, power off", "poweroff:go"), B("⬅️ No", "menu")]]), msg_id)
     if data == "poweroff:go":
         hb = hb_grace("1 week")
@@ -519,10 +478,11 @@ def main():
         raise SystemExit("OPS_BOT_TOKEN and OWNER_CHAT must be set")
     tg("setMyCommands", commands=[{"command": "menu", "description": "Controls"}, {"command": "status", "description": "Pi status"},
                                   {"command": "usage", "description": "CPU, memory, data, connections"}, {"command": "updates", "description": "Updates"},
-                                  {"command": "fan", "description": "Fans"}, {"command": "power", "description": "Power, under-voltage, load"}, {"command": "logs", "description": "Last log lines"}]
-                 + ([{"command": "rs", "description": rsops.NAME + " controls"}, {"command": "rs_status", "description": rsops.NAME + " status"},
-                     {"command": "rs_searches", "description": "Latest searches"}, {"command": "rs_abuse", "description": "Blocks and bans"},
-                     {"command": "rs_keys", "description": "API keys"}, {"command": "rs_help", "description": "All " + rsops.NAME + " commands"}]
+                                  {"command": "fan", "description": "Fans"}, {"command": "power", "description": "Power, under-voltage, load"}, {"command": "logs", "description": "Website activity"}]
+                 + ([{"command": "site", "description": "Website menu"}, {"command": "searches", "description": "Latest searches"},
+                     {"command": "blocked", "description": "Blocked visitors and bans"}, {"command": "keys", "description": "API keys"},
+                     {"command": "newkey", "description": "Make an API key: /newkey Name"}, {"command": "limits", "description": "Live limits"},
+                     {"command": "help", "description": "Every command"}]
                     if rsops.ENABLED else []))
     threading.Thread(target=fan_loop, daemon=True).start()
     threading.Thread(target=updates_loop, daemon=True).start()
@@ -581,10 +541,11 @@ def main():
                         tg("leaveChat", chat_id=chat)
                     continue
                 text = (u["message"].get("text") or "").strip()
-                if text.lower().startswith("/set"):
+                word = text.lstrip("/").split("@")[0].split()[0].lower() if text.startswith("/") and text[1:2].strip() else ""
+                if word == "set":
                     set_setting(chat, u["message"]["message_id"], text)
                     continue
-                if text.lower().startswith("/rs"):
+                if rsops.ENABLED and rsops.handles(word):
                     threading.Thread(target=rs_command, args=(chat, text), daemon=True).start()
                     continue
                 cmd = text.lstrip("/").split("@")[0].split()[0:1]
