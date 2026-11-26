@@ -18,6 +18,7 @@ import requests
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import scanner.ipv4  # noqa: E402,F401  every outgoing connection over IPv4 (scanner/ipv4.py)
+import rsops  # noqa: E402  web app controls (pi/rsops.py), active only when RS_OPS_DB is set
 
 IST = timezone(timedelta(hours=5, minutes=30))
 TOKEN = os.environ.get("OPS_BOT_TOKEN", "")
@@ -86,7 +87,7 @@ MENU = [[B("📊 Status", "status"), B("📈 Usage", "usage")],
         [B("⚡ Power", "power"), B("🌀 Fans", "fan")],
         [B("🟢 Scanner", "scanner"), B("📜 Logs", "logs")],
         [B("🛡 Updates", "updates"), B("⬆️ Update now", "update")],
-        [B("🧪 Stress test", "stress")],
+        [B("🧪 Stress test", "stress")] + ([B("🔎 " + rsops.NAME, "rs")] if rsops.ENABLED else []),
         [B("🔁 Reboot Pi", "reboot"), B("⏻ Power off", "poweroff")]]
 POWER = None   # power.Monitor, started in main()
 
@@ -179,17 +180,19 @@ def status_view():
     except Exception:
         live = "off (runs in market hours)"
     now = datetime.now(IST)
+    scanner_on = sh("systemctl", "is-enabled", "nse-day.timer") == "enabled"
     text = "\n".join([
         f"📊 <b>Pi status</b> · {now:%a %d %b, %I:%M %p}",
         f"🌡 {t:.1f}°C · ⚡ power {throttle_words()}" + (f" · ≈{POWER.now_w:.1f} W" if POWER and POWER.now_w else ""),
         f"🧠 {avail} MB memory free · 💾 {disk[3]} free of {disk[1]}",
         f"⏱ up {sh('uptime', '-p').replace('up ', '')}",
         "",
+    ] + ([rsops.status_line()] if rsops.ENABLED else []) + ([
         f"🟢 Market-hours scanner: <b>{act['day']}</b>" + (f" · next start {html.escape(nxt)}" if act['day'] != 'active' and nxt else ""),
         f"📡 Live stream server: {live}",
         f"🌙 Evening reports: {act['evening']}",
         f"🗓 Lock-in refresh (7:30 pm): {act['tracker']}",
-    ])
+    ] if scanner_on else ["🟢 Market scanner: retired (timers off)"]))
     return text, [[B("🔄 Refresh", "status"), B("⬅️ Menu", "menu")]]
 
 
@@ -341,6 +344,8 @@ def handle(chat, data, msg_id=None):
         return show(chat, ("🍓 <b>NSE server</b>\nRaspberry Pi controls and technical alerts. Market alerts stay in the main bot.", MENU), msg_id)
     if data == "status":
         return show(chat, status_view(), msg_id)
+    if data == "rs" or data.startswith("rs:"):
+        return show(chat, rsops.view(data), msg_id)
     if data == "fan":
         return show(chat, fan_view(), msg_id)
     if data.startswith("fan:"):
@@ -494,12 +499,31 @@ def _heartbeat_off():
         pass
 
 
+def is_owner(user, chat):
+    """Only the owner's own Telegram account, in a private chat with the bot, may use it."""
+    return bool(user) and str(user.get("id")) == OWNER and not user.get("is_bot") and chat.get("type") == "private"
+
+
+def rs_command(chat, text):
+    def send(text_html, kb=None):
+        body = {"chat_id": chat, "text": text_html, "parse_mode": "HTML", "disable_web_page_preview": True}
+        if kb:
+            body["reply_markup"] = {"inline_keyboard": kb}
+        r = tg("sendMessage", **body)
+        return (r.get("result") or {}).get("message_id")
+    rsops.command(text, send, lambda mid, secs: rsops.delete_after(tg, chat, mid, secs))
+
+
 def main():
     if not (TOKEN and OWNER):
         raise SystemExit("OPS_BOT_TOKEN and OWNER_CHAT must be set")
     tg("setMyCommands", commands=[{"command": "menu", "description": "Controls"}, {"command": "status", "description": "Pi status"},
                                   {"command": "usage", "description": "CPU, memory, data, connections"}, {"command": "updates", "description": "Updates"},
-                                  {"command": "fan", "description": "Fans"}, {"command": "power", "description": "Power, under-voltage, load"}, {"command": "logs", "description": "Last log lines"}])
+                                  {"command": "fan", "description": "Fans"}, {"command": "power", "description": "Power, under-voltage, load"}, {"command": "logs", "description": "Last log lines"}]
+                 + ([{"command": "rs", "description": rsops.NAME + " controls"}, {"command": "rs_status", "description": rsops.NAME + " status"},
+                     {"command": "rs_searches", "description": "Latest searches"}, {"command": "rs_abuse", "description": "Blocks and bans"},
+                     {"command": "rs_keys", "description": "API keys"}, {"command": "rs_help", "description": "All " + rsops.NAME + " commands"}]
+                    if rsops.ENABLED else []))
     threading.Thread(target=fan_loop, daemon=True).start()
     threading.Thread(target=updates_loop, daemon=True).start()
     global POWER
@@ -544,16 +568,24 @@ def main():
                 cq = u["callback_query"]
                 chat = str(cq["message"]["chat"]["id"])
                 threading.Thread(target=tg, args=("answerCallbackQuery",), kwargs={"callback_query_id": cq["id"]}, daemon=True).start()
-                if chat == OWNER:
+                if chat == OWNER and is_owner(cq.get("from"), cq["message"]["chat"]):
                     threading.Thread(target=handle, args=(chat, cq.get("data", ""), cq["message"]["message_id"]), daemon=True).start()
             elif "message" in u:
                 chat = str(u["message"]["chat"]["id"])
-                if chat != OWNER:
-                    tg("sendMessage", chat_id=chat, text="This bot is private.")
+                if chat != OWNER or not is_owner(u["message"].get("from"), u["message"]["chat"]):
+                    who = (u["message"].get("from") or {}).get("id")
+                    print(f"refused message from user {who} in chat {chat}", flush=True)
+                    if u["message"]["chat"].get("type") == "private":
+                        tg("sendMessage", chat_id=chat, text="This bot is private.")
+                    else:
+                        tg("leaveChat", chat_id=chat)
                     continue
                 text = (u["message"].get("text") or "").strip()
                 if text.lower().startswith("/set"):
                     set_setting(chat, u["message"]["message_id"], text)
+                    continue
+                if text.lower().startswith("/rs"):
+                    threading.Thread(target=rs_command, args=(chat, text), daemon=True).start()
                     continue
                 cmd = text.lstrip("/").split("@")[0].split()[0:1]
                 threading.Thread(target=handle, args=(chat, cmd[0].lower() if cmd else "menu"), daemon=True).start()

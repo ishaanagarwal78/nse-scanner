@@ -158,7 +158,8 @@ def main(daily=False):
                                      ("evening", "19:50", "22:00", "the 7:15 pm evening reports")):
             if by <= hm < upto and not ops.marked_today(name):
                 problems.append(f"⏰ Missed: {what} had not run by {by}.")
-    if now.weekday() < 5:
+    tracker_on = sh("systemctl", "is-enabled", "nse-tracker.timer") == "enabled"
+    if now.weekday() < 5 and tracker_on:
         hm = now.strftime("%H:%M")
         if "20:15" <= hm < "23:00":
             try:
@@ -168,6 +169,29 @@ def main(daily=False):
                     problems.append(f"⏰ Missed: the 7:30 pm lock-in data refresh. Last one was {str(s.get('generated_at', '?'))[:16]}.")
             except Exception as e:
                 problems.append(f"🌐 Could not check the website's data: {e}")
+    # web app on the Pi (pi/rsops.py): service running, /health answering, database readable; two checks in a row
+    if os.environ.get("RS_OPS_DB"):
+        name = os.environ.get("RS_NAME", "Website")
+        unit = os.environ.get("RS_UNIT", "")
+        why = ""
+        if unit and sh("systemctl", "is-active", unit) != "active":
+            why = f"service {unit} is {sh('systemctl', 'is-active', unit) or 'unknown'}"
+        else:
+            try:
+                h = requests.get(os.environ.get("RS_HEALTH", "http://127.0.0.1:8000/health"), timeout=8).json()
+                if not h.get("database_ready"):
+                    why = "the database is not readable"
+            except Exception as e:
+                why = f"/health is not answering ({type(e).__name__})"
+        if why:
+            st["rs_down"] = st.get("rs_down", 0) + 1
+            if st["rs_down"] >= 2:
+                problems.append(f"🔎 {name} is down: {why}.")
+        elif st.get("rs_down", 0) >= 2:
+            problems.append(f"✅ {name} is working again.")
+            st["rs_down"] = 0
+        else:
+            st["rs_down"] = 0
     if scanner_on and market_hours(now) and now.strftime("%H:%M") >= "08:35" and not day_active and not st.get("heat_stopped"):
         problems.append("⚠️ The market-hours scanner is not running. Run: sudo systemctl start nse-day")
 
