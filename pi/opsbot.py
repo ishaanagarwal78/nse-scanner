@@ -83,12 +83,13 @@ def B(text, data):
     return {"text": text, "callback_data": data}
 
 
-MENU = ([[B("🔎 " + rsops.NAME, "rs")]] if rsops.ENABLED else []) + [
-        [B("📊 Status", "status"), B("📈 Usage", "usage")],
-        [B("⚡ Power", "power"), B("🌀 Fans", "fan")],
-        [B("📜 Logs", "logs"), B("🧪 Stress test", "stress")],
-        [B("🛡 Updates", "updates"), B("⬆️ Update now", "update")],
-        [B("🔁 Reboot Pi", "reboot"), B("⏻ Power off", "poweroff")]]
+nav = rsops.nav   # the same bottom row everywhere: 🔄 Refresh · ← Back · 🏠 Home
+SERVER = (None, "srv", "← Server")
+HOME_KB = ([[B("🔍 Searches", "rs:searches"), B("🛡 Security", "rs:sec")],
+            [B("🔑 API keys", "rs:keys"), B("⚙️ Limits", "rs:lim")],
+            [B("📜 Activity", "logs"), B("🖥 Server", "srv")]] if rsops.ENABLED else [[B("🖥 Server", "srv")]]) + \
+          [[B("🔄 Refresh", "menu")]]
+AWAIT = {}   # the reply prompt the owner is answering: {"kind", "arg", "prompt"} (kept in memory only)
 POWER = None   # power.Monitor, started in main()
 
 # Written by nse-clean-shutdown.service while the Pi shuts down properly; missing at boot = power cut or crash
@@ -139,12 +140,12 @@ def fan_view():
         return ("🌀 <b>Fans</b>\n\nThe fans are wired straight to the Pi's 5V pins, so they always run and software "
                 "can't switch them.\n\nTo control them from here: connect a small relay or transistor module between the "
                 f"fans and GPIO {FAN_GPIO} (physical pin 8), then set FAN_WIRED=1 in the Pi's settings. "
-                f"Auto mode then runs them above {FAN_ON_C:.0f}°C only.\n\nNow: {t:.0f}°C."), [[B("⬅️ Menu", "menu")]]
+                f"Auto mode then runs them above {FAN_ON_C:.0f}°C only.\n\nNow: {t:.0f}°C."), [nav(*SERVER)]
     mode = st.get("fan", "auto")
     text = (f"🌀 <b>Fans</b>: {'running' if fan_is_on() else 'off'} · mode <b>{mode}</b>\n"
             f"Pi at {t:.0f}°C. Auto runs them above {FAN_ON_C:.0f}°C and stops them below {FAN_OFF_C:.0f}°C.")
     kb = [[B(("✅ " if mode == m else "") + label, f"fan:{m}") for m, label in (("on", "On"), ("off", "Off"), ("auto", "Auto"))],
-          [B("⬅️ Menu", "menu")]]
+          nav("fan", "srv", "← Server")]
     return text, kb
 
 
@@ -165,23 +166,6 @@ def throttle_words():
     if v & 0x40000:
         w.append("slowed down since boot")
     return ", ".join(w) or "OK"
-
-
-def status_view():
-    t = temp_c()
-    mem = sh("free", "-m").splitlines()
-    avail = mem[1].split()[-1] if len(mem) > 1 else "?"
-    disk = sh("df", "-h", "/").splitlines()[-1].split()
-    now = datetime.now(IST)
-    tunnel = sh("systemctl", "is-active", "cloudflared")
-    text = "\n".join([
-        f"📊 <b>Pi status</b> · {now:%a %d %b, %I:%M %p}",
-        f"🌡 {t:.1f}°C · ⚡ power {throttle_words()}" + (f" · ≈{POWER.now_w:.1f} W" if POWER and POWER.now_w else ""),
-        f"🧠 {avail} MB memory free · 💾 {disk[3]} free of {disk[1]}",
-        f"⏱ up {sh('uptime', '-p').replace('up ', '')}",
-        "",
-    ] + ([rsops.status_line()] if rsops.ENABLED else []) + [f"🌐 Cloudflare tunnel: {tunnel}"])
-    return text, [[B("🔄 Refresh", "status"), B("⬅️ Menu", "menu")]]
 
 
 def _net_bytes():
@@ -206,25 +190,49 @@ def _cpu_pct(interval=1.0):
     return 100 * (1 - (i2 - i1) / max(1, t2 - t1))
 
 
-def usage_view():
-    gb = lambda b: f"{b / 1e9:.2f} GB" if b >= 1e9 else f"{b / 1e6:.0f} MB"
-    rx, tx = _net_bytes()
-    load = open("/proc/loadavg").read().split()[:3]
-    mem = sh("free", "-m").splitlines()[1].split()
-    app_mem = sh("systemctl", "show", rsops.UNIT, "-p", "MemoryCurrent", "--value") if rsops.UNIT else ""
-    try:
-        app_mem = f"{int(app_mem) / 1e6:.0f} MB"
-    except ValueError:
-        app_mem = "not running"
-    lines = [
-        "📈 <b>Usage</b>",
-        f"⚙️ CPU {_cpu_pct():.0f}% · load {' / '.join(load)} (1, 5, 15 min; 4 cores)",
-        f"🧠 Memory {mem[2]} MB used of {mem[1]} MB" + (f" · {html.escape(rsops.NAME)} {app_mem}" if rsops.ENABLED else ""),
-        f"🌐 Data since boot: {gb(rx)} down, {gb(tx)} up",
-    ]
+def home_view():
+    """The one screen everything starts from: website health and today's numbers, plus the Pi in one line."""
+    t = temp_c()
+    mem = sh("free", "-m").splitlines()
+    avail = mem[1].split()[-1] if len(mem) > 1 else "?"
+    power = throttle_words()
+    deg = f"{t:.0f}°C" if t is not None else "temperature unknown"
+    pi = f"🍓 Pi {deg} · power {'OK' if power == 'OK' else '⚠️ ' + power} · {avail} MB memory free"
+    lines = [f"🏠 <b>Control panel</b> · {datetime.now(IST):%a %d %b, %I:%M %p}", ""]
     if rsops.ENABLED:
-        lines.append(rsops.usage_line())
-    return "\n".join(lines), [[B("🔄 Refresh", "usage"), B("⬅️ Menu", "menu")]]
+        web = rsops.home_lines()
+        lines += [web[0], pi] + web[1:]
+    else:
+        lines.append(pi)
+    return "\n".join(lines), HOME_KB
+
+
+def server_view():
+    """Raspberry Pi, website service and tunnel on one screen, with every machine control below it."""
+    gb = lambda b: f"{b / 1e9:.2f} GB" if b >= 1e9 else f"{b / 1e6:.0f} MB"
+    t = temp_c()
+    mem = sh("free", "-m").splitlines()[1].split()
+    disk = sh("df", "-h", "/").splitlines()[-1].split()
+    rx, tx = _net_bytes()
+    tunnel = sh("systemctl", "is-active", "cloudflared")
+    watts = f" · ≈{POWER.now_w:.1f} W" if POWER and POWER.now_w else ""
+    lines = [
+        "🖥 <b>Server</b>",
+        "",
+        f"🍓 Raspberry Pi · up {sh('uptime', '-p').replace('up ', '')}",
+        f"🌡 {f'{t:.1f}°C' if t is not None else 'temperature unknown'} · ⚡ power {throttle_words()}{watts}",
+        f"⚙️ CPU {_cpu_pct():.0f}% · 🧠 {mem[-1]} MB free of {mem[1]} MB",
+        f"💾 {disk[3]} free of {disk[1]} on the SD card",
+        f"📶 Data since boot: {gb(rx)} down, {gb(tx)} up",
+        "",
+    ] + ([rsops.service_line()] if rsops.ENABLED and rsops.UNIT else []) + [
+        f"🌐 Cloudflare tunnel: <b>{html.escape(tunnel)}</b>",
+    ]
+    kb = [[B("🌀 Fans", "fan"), B("⚡ Power", "power"), B("🛡 Updates", "updates")],
+          ([B("🔁 Restart website", "rs:restart")] if rsops.ENABLED else []) + [B("🧪 Stress test", "stress")],
+          [B("🔁 Reboot Pi", "reboot"), B("⏻ Power off", "poweroff")],
+          nav("srv")]
+    return "\n".join(lines), kb
 
 
 UPD = {"pending": "?", "sec": "?", "behind": "?", "at": 0}
@@ -263,14 +271,14 @@ def updates_view():
         f"<i>Checked {int((time.time() - UPD['at']) // 60)} min ago</i>" if UPD["at"] else "<i>First check running…</i>",
         f"<i>{html.escape(last[-200:])}</i>" if last else "",
     ])
-    return text, [[B("⬆️ Update bot now", "update"), B("🔄 Check again", "updates:check")], [B("⬅️ Menu", "menu")]]
+    return text, [[B("⬆️ Update bot now", "update"), B("🔎 Check again", "updates:check")], nav("updates", "srv", "← Server")]
 
 
 def logs_view():
     if rsops.ENABLED:
         return rsops.activity_view()
     out = sh("journalctl", "-u", "nse-opsbot", "-n", "25", "--no-pager", "-o", "cat")
-    return f"📜 <b>Last log lines</b>\n<pre>{html.escape(out[-3300:] or 'No log lines yet.')}</pre>", [[B("🔄 Refresh", "logs"), B("⬅️ Menu", "menu")]]
+    return f"📜 <b>Last log lines</b>\n<pre>{html.escape(out[-3300:] or 'No log lines yet.')}</pre>", [nav("logs")]
 
 
 def stress(chat, msg_id, minutes=10):
@@ -301,21 +309,59 @@ def stress(chat, msg_id, minutes=10):
 
 # ---------- bot loop ----------
 def show(chat, view, msg_id=None):
-    text, kb = view
+    """Show a screen: edit the message the button was on, or send a new one. A screen may add
+    {"delete_after": seconds} as a third element (used for messages that contain a new API key)."""
+    text, kb = view[0], view[1]
+    opts = view[2] if len(view) > 2 else {}
+    shown = None
     if msg_id:
-        r = tg("editMessageText", chat_id=chat, message_id=msg_id, text=text, parse_mode="HTML", reply_markup={"inline_keyboard": kb})
+        r = tg("editMessageText", chat_id=chat, message_id=msg_id, text=text, parse_mode="HTML",
+               disable_web_page_preview=True, reply_markup={"inline_keyboard": kb})
         if r.get("ok") or "not modified" in str(r.get("description", "")):
-            return
-    tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML", reply_markup={"inline_keyboard": kb})
+            shown = msg_id
+    if shown is None:
+        r = tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML", disable_web_page_preview=True,
+               reply_markup={"inline_keyboard": kb})
+        shown = (r.get("result") or {}).get("message_id")
+    if opts.get("delete_after") and shown:
+        rsops.delete_after(tg, chat, shown, opts["delete_after"])
+
+
+def ask(chat, kind, arg):
+    """Ask the owner to type something (a key name, an address, a number) as a reply."""
+    prompt = rsops.ask_prompt(kind, arg) if rsops.ENABLED else None
+    if not prompt:
+        return show(chat, home_view())
+    text, placeholder = prompt
+    r = tg("sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+           reply_markup={"force_reply": True, "input_field_placeholder": placeholder[:64]})
+    AWAIT.clear()
+    AWAIT.update(kind=kind, arg=arg, prompt=(r.get("result") or {}).get("message_id"))
+
+
+def answered(chat, msg_id, text):
+    """The owner replied to an ask() prompt: tidy both messages away and show the result."""
+    kind, arg, prompt = AWAIT.get("kind"), AWAIT.get("arg", ""), AWAIT.get("prompt")
+    AWAIT.clear()
+    for mid in (prompt, msg_id):
+        if mid:
+            tg("deleteMessage", chat_id=chat, message_id=mid)
+    try:
+        show(chat, rsops.answer(kind, arg, text))
+    except Exception as ex:
+        show(chat, (f"⚠️ {html.escape(type(ex).__name__)}: {html.escape(str(ex))[:300]}", [nav()]))
 
 
 def handle(chat, data, msg_id=None):
     st = load()
-    if data in ("menu", "start", "help"):
-        return show(chat, ("🍓 <b>Pi server</b>\nWebsite, Raspberry Pi controls and alerts.", MENU), msg_id)
-    if data == "status":
-        return show(chat, status_view(), msg_id)
-    if data == "rs" or data.startswith("rs:"):
+    if data in ("menu", "start", "home", "rs"):
+        return show(chat, home_view(), msg_id)
+    if data in ("srv", "server", "status", "usage"):
+        return show(chat, server_view(), msg_id)
+    if data.startswith("ask:"):
+        _, kind, *rest = data.split(":", 2)
+        return ask(chat, kind, rest[0] if rest else "")
+    if data.startswith("rs:"):
         return show(chat, rsops.view(data), msg_id)
     if data == "fan":
         return show(chat, fan_view(), msg_id)
@@ -328,16 +374,14 @@ def handle(chat, data, msg_id=None):
         return show(chat, fan_view(), msg_id)
     if data == "power":
         text = POWER.view() if POWER else "⚡ The power monitor is starting; try again in a few seconds."
-        return show(chat, (text, [[B("🔄 Refresh", "power"), B("⬅️ Menu", "menu")]]), msg_id)
-    if data == "usage":
-        return show(chat, usage_view(), msg_id)
+        return show(chat, (text, [nav("power", "srv", "← Server")]), msg_id)
     if data == "updates":
         return show(chat, updates_view(), msg_id)
     if data == "updates:check":
         show(chat, ("🛡 Checking for updates…", []), msg_id)
         _refresh_updates()
         return show(chat, updates_view(), msg_id)
-    if data == "logs":
+    if data in ("logs", "activity"):
         return show(chat, logs_view(), msg_id)
     if data == "update":
         show(chat, ("⬆️ Updating… this takes up to a minute.", []), msg_id)
@@ -349,20 +393,20 @@ def handle(chat, data, msg_id=None):
             sh("git", "-C", repo, "diff", "--name-only", before, "HEAD", "--", "pi/", "scanner/ipv4.py") != ""
         show(chat, (f"⬆️ Updated to <code>{html.escape(rev)}</code>."
                     + ("\n🔄 This update changes the ops bot itself, so it restarts now; back in about 15 seconds." if bot_changed else ""),
-                    [[B("⬅️ Menu", "menu")]]), msg_id)
+                    [nav(*SERVER)]), msg_id)
         if bot_changed:
             time.sleep(1)
             os._exit(0)   # systemd (Restart=always) starts the bot again with the new code
         return
     if data == "stress":
         return show(chat, ("🧪 Run all 4 cores at full power for 10 minutes and record the peak temperature? "
-                           "The website stays up but may be slower meanwhile.", [[B("✅ Run it", "stress:go"), B("⬅️ Menu", "menu")]]), msg_id)
+                           "The website stays up but may be slower meanwhile.", [[B("✅ Run it", "stress:go"), B("No", "srv")]]), msg_id)
     if data == "stress:go":
         threading.Thread(target=stress, args=(chat, msg_id), daemon=True).start()
         return
     if data == "reboot":
         return show(chat, ("🔁 Reboot the Pi now? It's back in about 2 minutes; the website restarts by itself.",
-                           [[B("✅ Yes, reboot", "reboot:go"), B("⬅️ No", "menu")]]), msg_id)
+                           [[B("✅ Yes, reboot", "reboot:go"), B("No", "srv")]]), msg_id)
     if data == "reboot:go":
         show(chat, ("🔁 Rebooting… services stop first, then the Pi restarts. I'll message you when I'm back.", []), msg_id)
         st["rebooting"] = True
@@ -374,7 +418,7 @@ def handle(chat, data, msg_id=None):
         return show(chat, ("⏻ <b>Power off the Pi?</b>\n\nIt stops every service, saves everything to the card and shuts down. "
                            "<b>It will not come back by itself</b>: a Pi 3B has no power button, so to start it again "
                            "unplug the power and plug it back in.\n\nWhile it's off, the website is offline.",
-                           [[B("✅ Yes, power off", "poweroff:go"), B("⬅️ No", "menu")]]), msg_id)
+                           [[B("✅ Yes, power off", "poweroff:go"), B("No", "srv")]]), msg_id)
     if data == "poweroff:go":
         hb = hb_grace("1 week")
         hb_note = ("Honeybadger's alarm is paused until the Pi is back (up to a week)." if hb else
@@ -387,7 +431,7 @@ def handle(chat, data, msg_id=None):
         sh("sync")
         sh("sudo", "systemctl", "poweroff")
         return
-    show(chat, ("Use the buttons below.", MENU), msg_id)
+    show(chat, home_view(), msg_id)
 
 
 # settings the owner may change from Telegram with /set NAME value (written to the scanner's .env, chmod 600)
@@ -465,6 +509,7 @@ def is_owner(user, chat):
 
 def rs_command(chat, text):
     def send(text_html, kb=None):
+        kb = kb or [nav()]
         body = {"chat_id": chat, "text": text_html, "parse_mode": "HTML", "disable_web_page_preview": True}
         if kb:
             body["reply_markup"] = {"inline_keyboard": kb}
@@ -476,14 +521,14 @@ def rs_command(chat, text):
 def main():
     if not (TOKEN and OWNER):
         raise SystemExit("OPS_BOT_TOKEN and OWNER_CHAT must be set")
-    tg("setMyCommands", commands=[{"command": "menu", "description": "Controls"}, {"command": "status", "description": "Pi status"},
-                                  {"command": "usage", "description": "CPU, memory, data, connections"}, {"command": "updates", "description": "Updates"},
-                                  {"command": "fan", "description": "Fans"}, {"command": "power", "description": "Power, under-voltage, load"}, {"command": "logs", "description": "Website activity"}]
-                 + ([{"command": "site", "description": "Website menu"}, {"command": "searches", "description": "Latest searches"},
-                     {"command": "blocked", "description": "Blocked visitors and bans"}, {"command": "keys", "description": "API keys"},
-                     {"command": "newkey", "description": "Make an API key: /newkey Name"}, {"command": "limits", "description": "Live limits"},
-                     {"command": "help", "description": "Every command"}]
-                    if rsops.ENABLED else []))
+    tg("setMyCommands", commands=[{"command": "menu", "description": "🏠 Home: everything at a glance"}]
+                 + ([{"command": "searches", "description": "🔍 Latest searches"},
+                     {"command": "security", "description": "🛡 Blocked visitors and blocks"},
+                     {"command": "keys", "description": "🔑 API keys"},
+                     {"command": "limits", "description": "⚙️ Limits and on/off switches"},
+                     {"command": "activity", "description": "📜 Everything happening on the site"}] if rsops.ENABLED else [])
+                 + [{"command": "server", "description": "🖥 Pi, fans, power, updates"},
+                    {"command": "help", "description": "📖 How to use this bot"}])
     threading.Thread(target=fan_loop, daemon=True).start()
     threading.Thread(target=updates_loop, daemon=True).start()
     global POWER
@@ -542,6 +587,16 @@ def main():
                     continue
                 text = (u["message"].get("text") or "").strip()
                 word = text.lstrip("/").split("@")[0].split()[0].lower() if text.startswith("/") and text[1:2].strip() else ""
+                if AWAIT and text and not text.startswith("/"):
+                    threading.Thread(target=answered, args=(chat, u["message"]["message_id"], text), daemon=True).start()
+                    continue
+                if AWAIT:   # any command cancels a pending prompt
+                    if AWAIT.get("prompt"):
+                        tg("deleteMessage", chat_id=chat, message_id=AWAIT["prompt"])
+                    AWAIT.clear()
+                if word == "cancel":
+                    threading.Thread(target=show, args=(chat, home_view()), daemon=True).start()
+                    continue
                 if word == "set":
                     set_setting(chat, u["message"]["message_id"], text)
                     continue
